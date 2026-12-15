@@ -1,0 +1,9 @@
+{
+  "id": "inspector",
+  "name": "Inspector",
+  "version": "1.0.0",
+  "author": "Kothar",
+  "description": "Shows what Kothar sends the engine each turn, folded under your message, and lists what Kothar and extensions did on their own: model calls, permission answers, retries and more.",
+  "api": 1,
+  "uses": ["events","memory","panels","readChats","settings"]
+}
