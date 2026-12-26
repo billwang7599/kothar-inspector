@@ -18,10 +18,9 @@ import type {
   Usage,
 } from '@kothar/extension-api'
 import { activityStore, activityView, type Scope, type StoredEvent } from './activity.ts'
+import { createActivityLog } from './activity-log.ts'
 import { localTime } from './time.ts'
 
-// Compacted to the turns kept after this many events are added to one chat's Activity.
-const COMPACT_EVERY = 100
 // Open Activity tabs draw again at most this often while events come in.
 const REDRAW_MS = 300
 
@@ -342,10 +341,10 @@ export function createInspectorExtension(): Extension {
   }
   const keepOf = (values: Record<string, unknown>) => (typeof values.keep === 'number' ? values.keep : DEFAULT_KEEP)
   // Activity: each chat's tab filters (its scope and kind); the chats whose Activity tab drew since the last event, so
-  // only those draw again (a closed tab doesn't draw, so it drops out); events added per store since its compaction.
+  // only those draw again (a closed tab doesn't draw, so it drops out).
   const filters = new Map<string, { scope: Scope; kind: string }>()
   const watching = new Set<string>()
-  const added = new Map<string, number>()
+  const log = createActivityLog()
   let redraw: ReturnType<typeof setTimeout> | undefined
   const activityOf = (host: ExtensionHost, chatId: string | undefined) =>
     activityStore(chatId === undefined ? host.storage : host.chatStorage(chatId))
@@ -427,14 +426,7 @@ export function createInspectorExtension(): Extension {
     // A chat removed between an event and its delivery has no folder to keep it in: skipped, not an error.
     onActivity(event, { host, values }) {
       if (gone(host, event.chatId)) return
-      const store = activityOf(host, event.chatId)
-      store.add(event)
-      const key = event.chatId ?? ''
-      const count = (added.get(key) ?? 0) + 1
-      if (count >= COMPACT_EVERY) {
-        store.compact(keepOf(values))
-        added.set(key, 0)
-      } else added.set(key, count)
+      log.record(host, event, keepOf(values))
       redrawSoon(host)
     },
     // The engine's report of what a turn used goes with the turn it's for.
@@ -494,9 +486,20 @@ export function createInspectorExtension(): Extension {
         },
       },
     ],
+    // Messages deleted while the Inspector was off, or before it cleared its Activity of them, go now.
+    onStart({ host }) {
+      return log.clearAll(host, (chatId, fate, since) => {
+        const store = storeOf(host, chatId)
+        if (!store.read().some((turn) => turn.at >= since && fate({ ...turn, kind: 'turn' }) === 'drop')) return
+        store.forgetSince(since)
+        matched.delete(chatId)
+      })
+    },
+    onStop: () => log.stop(),
     onMessagesRemoved({ chat, since }, { host }) {
       storeOf(host, chat.id).forgetSince(since)
       matched.delete(chat.id)
+      log.messagesRemoved(host, chat.id)
       host.refresh(chat.id)
     },
     onChatRemoved(chat) {
@@ -504,7 +507,7 @@ export function createInspectorExtension(): Extension {
       parsed.delete(chat.id)
       matched.delete(chat.id)
       watching.delete(chat.id)
-      added.delete(chat.id)
+      log.chatRemoved(chat.id)
     },
   }
 }

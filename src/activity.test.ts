@@ -310,6 +310,124 @@ describe('Activity', () => {
   })
 })
 
+describe('deleting a message', () => {
+  // Rewrites each message, as Plan does, so the Activity holds its text.
+  const rewriter: Extension = { id: 'rewriter', name: 'Rewriter', description: '', enabledByDefault: true, transformMessage: (text) => `[rewritten] ${text}` }
+  // Turns a millisecond apart or more, as real ones are.
+  const tick = () => {
+    const now = Date.now()
+    return until(() => Date.now() > now + 1)
+  }
+  const talk = async (t: Awaited<ReturnType<typeof core>>, id: string, texts: string[]) => {
+    for (const text of texts) {
+      await tick()
+      await t.send(id, text)
+      await tick()
+      await t.host().complete({ system: 'Summarize.', prompt: `So far: ${text}`, timeoutMs: 5000, chatId: id })
+    }
+  }
+  const onDisk = (t: Awaited<ReturnType<typeof core>>, id: string) => {
+    const dir = join(t.garage, 'chats', id, 'inspector')
+    return readdirSync(dir, { recursive: true, withFileTypes: true })
+      .filter((file) => file.isFile())
+      .map((file) => readFileSync(join(file.parentPath, file.name), 'utf8'))
+      .join('\n')
+  }
+  const entryOf = (t: Awaited<ReturnType<typeof core>>, id: string, words: string) =>
+    t.chat(id)!.entries.findIndex((e) => e.type === 'user.message' && e.text.includes(words))
+
+  it('takes its text off the disk, and leaves the other messages’ events', async () => {
+    const t = await core(undefined, [rewriter])
+    const id = t.create()
+    await talk(t, id, ['first', 'my key is sk-SECRET', 'third'])
+    expect(onDisk(t, id)).toContain('SECRET')
+    const before = t.events(id)
+    expect(before.map((e) => e.kind)).toEqual(['turn', 'model', 'turn', 'model', 'turn', 'model'])
+
+    t.handle({ type: 'chat.deleteMessage', chatId: id, entry: entryOf(t, id, 'SECRET') })
+
+    expect(onDisk(t, id)).not.toContain('SECRET')
+    const after = t.events(id)
+    // Its own event is gone. The first message's are as they were, and so is the third's own; a later summary keeps its line only.
+    expect(after.map((e) => e.id)).toEqual([before[0], before[1], before[3], before[4], before[5]].map((e) => e!.id))
+    expect([after[0], after[1], after[3]]).toEqual([before[0], before[1], before[4]])
+    expect(after[1]!.sections!.map((s) => t.text(id, s.hash))).toEqual(['Summarize.', 'So far: first'])
+    expect([after[2], after[4]]).toEqual([before[3]!, before[5]!].map(({ sections: _s, result: _r, ...rest }) => ({ ...rest, stripped: true })))
+    // What comes next is kept as ever.
+    await talk(t, id, ['fourth'])
+    expect(t.events(id).at(-1)!.sections!.map((s) => t.text(id, s.hash))).toEqual(['Summarize.', 'So far: fourth'])
+    expect(t.events(id)).toHaveLength(7)
+  })
+
+  it('while a turn runs, keeps what that turn writes, and drops what a summary begun before it still quotes', async () => {
+    const finish: (() => void)[] = []
+    const t = await core(
+      [
+        { type: 'tool.started', toolId: 'n', name: 'shell', kind: 'shell', summary: 'curl https://example.com', input: {} },
+        { type: 'permission', toolId: 'n', name: 'shell', kind: 'shell', summary: 'curl https://example.com', input: {}, output: 'ok', command: 'curl https://example.com' },
+        { type: 'text.completed', text: 'Done' },
+      ],
+      [rewriter],
+      (adapter) => ({
+        ...adapter,
+        async complete(machine, options) {
+          await new Promise<void>((resolve) => finish.push(resolve))
+          return adapter.complete!(machine, options)
+        },
+      }),
+    )
+    const id = t.create()
+    const ask = async (text: string) => {
+      await tick()
+      t.handle({ type: 'chat.send', chatId: id, text })
+      await until(() => t.chat(id)!.status === 'waiting')
+    }
+    const answer = async () => {
+      const asked = t.chat(id)!.entries.findLast((e) => e.type === 'permission.requested') as { requestId: string }
+      t.handle({ type: 'permission.respond', chatId: id, requestId: asked.requestId, allow: true })
+      await t.idle(id)
+    }
+    await ask('my key is sk-SECRET')
+    await answer()
+    const summary = t.host().complete({ system: 'Summarize.', prompt: 'So far: sk-SECRET', timeoutMs: 5000, chatId: id })
+    await until(() => finish.length === 1)
+    await ask('second')
+
+    t.handle({ type: 'chat.deleteMessage', chatId: id, entry: entryOf(t, id, 'SECRET') })
+    await tick()
+    finish[0]!()
+    await summary
+    await answer()
+
+    expect(onDisk(t, id)).not.toContain('SECRET')
+    expect(t.events(id).map((e) => [e.kind, e.decision, e.stripped])).toEqual([
+      ['turn', undefined, undefined],
+      ['model', undefined, true],
+      ['permission', 'allowed', undefined],
+    ])
+  })
+
+  it('clears what an older version left behind, or was deleted while it was off, when it starts', async () => {
+    const t = await core(undefined, [rewriter])
+    const id = t.create()
+    await talk(t, id, ['first', 'my key is sk-SECRET', 'third'])
+    t.handle({ type: 'extension.setEnabled', extensionId: 'inspector', enabled: false })
+    t.handle({ type: 'chat.deleteMessage', chatId: id, entry: entryOf(t, id, 'SECRET') })
+    expect(onDisk(t, id)).toContain('SECRET')
+
+    t.handle({ type: 'extension.setEnabled', extensionId: 'inspector', enabled: true })
+    await until(() => !onDisk(t, id).includes('SECRET'))
+    expect(t.events(id).filter((e) => e.kind === 'turn')).toHaveLength(2)
+    // Cleared once: what's written after that stays, whatever starts it again.
+    await talk(t, id, ['fourth'])
+    t.handle({ type: 'extension.setEnabled', extensionId: 'inspector', enabled: false })
+    t.handle({ type: 'extension.setEnabled', extensionId: 'inspector', enabled: true })
+    await until(() => existsSync(join(t.garage, 'chats', id, 'inspector', 'cleared.json')))
+    await tick()
+    expect(t.events(id).at(-1)!.sections!.map((s) => t.text(id, s.hash))).toEqual(['Summarize.', 'So far: fourth'])
+  })
+})
+
 describe('labels', () => {
   const event = (kind: string, title: string, label?: string) =>
     ({ id: title, at: '2026-12-03T10:00:00.000Z', kind, title, by: { name: 'X' }, ...(label && { label }) }) as unknown as Parameters<typeof filterOf>[0] & ActivityEvent
