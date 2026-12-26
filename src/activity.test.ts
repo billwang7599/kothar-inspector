@@ -205,7 +205,7 @@ describe('Activity', () => {
     expect(changes[1]!.detail).toContain('Careful is on.')
   })
 
-  it('lists quiet workers, messages, tool calls, carrying a turn on and an extension’s own events, and the space filter gathers them', async () => {
+  it('lists quiet subagents, messages, tool calls, carrying a turn on and an extension’s own events, and the space filter gathers them', async () => {
     const t = await core()
     const id = t.create()
     await t.send(id, 'first')
@@ -218,9 +218,9 @@ describe('Activity', () => {
     host.continue(id, 'Carry on, please.')
     await t.idle(id)
     expect(t.events(id).map((e) => [e.kind, e.title])).toEqual([
-      ['worker', 'Started a quiet worker: Researcher'],
+      ['worker', 'Started a quiet subagent: Researcher'],
       ['worker', 'Sent Researcher a message'],
-      ['tool', 'Called its own tool echo_back'],
+      ['tool', 'Called its own tool echo_back · text: hi'],
       ['other', 'Launched the browser'],
       ['retry', 'Carried the turn on'],
     ])
@@ -239,9 +239,9 @@ describe('Activity', () => {
     expect(titles(t.panel(id, 'activity'))).toEqual([
       'Carried the turn on',
       'Launched the browser',
-      'Called its own tool echo_back',
+      'Called its own tool echo_back · text: hi',
       'Sent Researcher a message',
-      'Started a quiet worker: Researcher',
+      'Started a quiet subagent: Researcher',
     ])
     // The whole space gathers what happened in chats under it, saying where.
     const child = host.createChat({ name: 'Child', parentId: id })
