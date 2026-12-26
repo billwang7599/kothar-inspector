@@ -94,7 +94,7 @@ function eventView(shown: Shown, opened: ReadonlySet<string>, time: TimeWords): 
 export const SCOPES: { scope: Scope; label: string; hint: string }[] = [
   { scope: 'chat', label: 'This chat', hint: 'What happened in this chat' },
   { scope: 'space', label: 'Whole space', hint: 'This space and its subagents' },
-  { scope: 'none', label: 'Not tied to a chat', hint: 'Calls no chat asked for' },
+  { scope: 'none', label: 'Other', hint: 'Not tied to a chat: calls no chat asked for' },
 ]
 
 export function activityView(events: Shown[], { scope, kind, limit, opened }: Drawing, time: TimeWords): ExtensionView {
