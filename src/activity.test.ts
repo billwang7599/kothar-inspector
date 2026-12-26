@@ -9,7 +9,8 @@ import type { Adapter, ClientMessage, CoreMessage } from '@kothar/core/shared'
 import { sandboxingMachine } from '@kothar/core/test-machine'
 import { until } from '@kothar/core/test-wait'
 import { timeWords } from '@kothar/core/shared'
-import { ACTIVITY_FILE, ACTIVITY_TEXT_DIR, activityView, filterOf, keptOf, MAX_EVENTS, parseEvents, type StoredEvent } from './activity.ts'
+import { ACTIVITY_FILE, ACTIVITY_TEXT_DIR, keptOf, MAX_EVENTS, parseEvents, type StoredEvent } from './activity.ts'
+import { activityView, filterOf, FIRST_SHOWN, MORE_SHOWN, type Shown } from './activity-view.ts'
 import { createInspectorExtension } from './index.ts'
 
 // The first model the core picks for summaries (SUMMARY_MODELS in the core's models.ts).
@@ -235,7 +236,7 @@ describe('Activity', () => {
     t.handle({ type: 'extension.panel.get', chatId: id, extension: 'inspector', panel: 'activity' })
     await until(() => t.panel(id, 'activity')?.type === 'stack')
     const titles = (view: ExtensionView | undefined) =>
-      (find(view, (v) => v.type === 'card') as { title: string }[]).map((c) => c.title).filter((title) => !['Input', 'Result', 'The message', 'Sent to carry it on'].includes(title))
+      (find(view, (v) => v.type === 'section') as { title: string }[]).map((section) => section.title)
     expect(titles(t.panel(id, 'activity'))).toEqual([
       'Carried the turn on',
       'Launched the browser',
@@ -249,6 +250,10 @@ describe('Activity', () => {
     t.handle({ type: 'extension.panel.action', chatId: id, extension: 'inspector', panel: 'activity', action: { name: 'scope', value: 'space' } })
     t.handle({ type: 'extension.panel.get', chatId: id, extension: 'inspector', panel: 'activity' })
     await until(() => titles(t.panel(id, 'activity')).includes('Something in the child'))
+    // Opened, it says where it happened.
+    const [inChild] = find(t.panel(id, 'activity'), (v) => v.type === 'section' && v.title === 'Something in the child') as { key: string }[]
+    t.handle({ type: 'extension.panel.action', chatId: id, extension: 'inspector', panel: 'activity', action: { name: 'fold', value: { key: inChild!.key, open: true } } })
+    await until(() => JSON.stringify(t.panel(id, 'activity')).includes('in Child'))
     expect(find(t.panel(id, 'activity'), (v) => v.type === 'text' && v.text.startsWith('Other · in Child · '))).toHaveLength(1)
   })
 
@@ -436,9 +441,59 @@ describe('labels', () => {
     expect(filterOf(event('browser', 'b'))).toBe('label:Browser')
     expect(filterOf(event('model', 'c'))).toBe('model')
     const events = [event('other', 'a', 'Browser'), event('browser', 'b'), event('model', 'c')].map((e) => ({ event: e as never, text: () => '' }))
-    const json = JSON.stringify(activityView(events, 'chat', 'label:Browser', timeWords()))
+    const json = JSON.stringify(activityView(events, { scope: 'chat', kind: 'label:Browser', limit: 50, opened: new Set(['a', 'b', 'c']) }, timeWords()))
     expect(json).toContain('"label":"Browser"')
     expect(json).toContain('Browser · ')
     expect(json).not.toContain('Model call · ')
+  })
+})
+
+describe('a long Activity', () => {
+  const events = (count: number, reads: string[]): Shown[] =>
+    Array.from({ length: count }, (_, i) => ({
+      event: {
+        id: `e${i}`,
+        at: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+        kind: 'model',
+        by: { name: 'Memory' },
+        title: `Call ${i}`,
+        detail: `took ${i} s`,
+        sections: [{ label: 'Prompt', hash: `p${i}`, chars: 4000 }],
+        result: { hash: `r${i}`, chars: 40 },
+      } as StoredEvent,
+      text: (hash) => (reads.push(hash), `text of ${hash}`),
+    }))
+  const draw = (all: Shown[], opened: string[] = [], limit = FIRST_SHOWN) =>
+    activityView(all, { scope: 'chat', kind: 'all', limit, opened: new Set(opened) }, timeWords())
+  const codes = (view: ExtensionView) => (find(view, (v) => v.type === 'code') as { text: string }[]).map((v) => v.text)
+
+  it('reads an event’s texts only once they’re opened, one by one', () => {
+    const reads: string[] = []
+    const all = events(3, reads)
+    expect(codes(draw(all))).toEqual([])
+    expect(codes(draw(all, ['e1']))).toEqual(['took 1 s'])
+    expect(reads).toEqual([])
+    expect(codes(draw(all, ['e1', 'e1/0']))).toEqual(['took 1 s', 'text of p1'])
+    expect(reads).toEqual(['p1'])
+  })
+
+  it('draws the newest first, and more when asked, until every one is there', () => {
+    const all = events(MAX_EVENTS, [])
+    const titles = (view: ExtensionView) => (find(view, (v) => v.type === 'section') as { title: string }[]).map((v) => v.title)
+    const labels = (view: ExtensionView) => find(view, (v) => v.type === 'button').map((v) => (v as { label: string }).label)
+    const first = draw(all)
+    expect(titles(first)).toHaveLength(FIRST_SHOWN)
+    expect(titles(first)[0]).toBe(`Call ${MAX_EVENTS - 1}`)
+    expect(labels(first)).toEqual([`Show ${MORE_SHOWN} more`])
+    const most = draw(all, [], MAX_EVENTS - 10)
+    expect(labels(most)).toEqual(['Show 10 more'])
+    const whole = draw(all, [], MAX_EVENTS)
+    expect(titles(whole).at(-1)).toBe('Call 0')
+    expect(labels(whole)).toEqual([])
+  })
+
+  it('stays quick to draw: a thousand events with long texts make a small view', () => {
+    const all = events(MAX_EVENTS, []).map((shown) => ({ ...shown, text: () => 'x'.repeat(20_000) }))
+    expect(JSON.stringify(draw(all)).length).toBeLessThan(50_000)
   })
 })

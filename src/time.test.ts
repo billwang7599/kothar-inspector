@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it } from 'vitest'
-import { activityView, type StoredEvent } from './activity.ts'
+import type { StoredEvent } from './activity.ts'
+import { activityView } from './activity-view.ts'
 import { timeWords } from '@kothar/core/shared'
 import { localTime } from './time.ts'
 
@@ -30,12 +31,12 @@ it('says a moment in local time, Today, Yesterday or the date, and in full with 
 
 it('Activity draws no heading of its own, and shows local times with the full date in a hint', () => {
   const event: StoredEvent = { id: 'e', at: '2026-11-29T03:30:00Z', kind: 'model', by: { name: 'Kothar' }, title: 'Summarised' }
-  const view = activityView([{ event, text: () => '' }], 'chat', 'all', time)
+  const view = activityView([{ event, text: () => '' }], { scope: 'chat', kind: 'all', limit: 50, opened: new Set(['e']) }, time)
   const json = JSON.stringify(view)
   expect(json).not.toContain('"type":"heading"')
   expect(json).not.toContain('2026-11-29T03:30:00Z')
   expect(json).not.toContain('03:30:00')
-  const card = (view as { children: { type: string; badges?: { text: string; tone?: string; hint?: string }[] }[] }).children.find((c) => c.type === 'card')!
-  const badge = card.badges!.at(-1)!
+  const section = (view as { children: { type: string; badges?: { text: string; tone?: string; hint?: string }[] }[] }).children.find((c) => c.type === 'section')!
+  const badge = section.badges!.at(-1)!
   expect(badge).toMatchObject({ tone: 'faint', text: expect.stringMatching(/^Yesterday 10:30:00\sPM$/), hint: expect.stringContaining('November 28, 2026') })
 })

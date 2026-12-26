@@ -4,7 +4,6 @@
 // with the chat), capped at the last turns and with each distinct text stored once.
 import { createHash } from 'node:crypto'
 import type {
-  ChatDetail,
   ChatEntry,
   Extension,
   ExtensionHost,
@@ -17,12 +16,9 @@ import type {
   TimeWords,
   Usage,
 } from '@kothar/extension-api'
-import { activityStore, activityView, type Scope, type StoredEvent } from './activity.ts'
 import { createActivityLog } from './activity-log.ts'
+import { createActivityPanel } from './activity-panel.ts'
 import { localTime } from './time.ts'
-
-// Open Activity tabs draw again at most this often while events come in.
-const REDRAW_MS = 300
 
 export const SENT_FILE = 'inspector/sent.json'
 export const TEXT_DIR = 'inspector/text'
@@ -340,65 +336,10 @@ export function createInspectorExtension(): Extension {
     return { store, turns, byEntry }
   }
   const keepOf = (values: Record<string, unknown>) => (typeof values.keep === 'number' ? values.keep : DEFAULT_KEEP)
-  // Activity: each chat's tab filters (its scope and kind); the chats whose Activity tab drew since the last event, so
-  // only those draw again (a closed tab doesn't draw, so it drops out).
-  const filters = new Map<string, { scope: Scope; kind: string }>()
-  const watching = new Set<string>()
   const log = createActivityLog()
-  let redraw: ReturnType<typeof setTimeout> | undefined
-  const activityOf = (host: ExtensionHost, chatId: string | undefined) =>
-    activityStore(chatId === undefined ? host.storage : host.chatStorage(chatId))
+  const activity = createActivityPanel()
   // A chat Kothar no longer keeps (removed, such as a finished worker), whose storage would throw "Unknown chat".
   const gone = (host: ExtensionHost, chatId: string | undefined) => chatId !== undefined && !host.chat(chatId)
-  const redrawSoon = (host: ExtensionHost) => {
-    if (redraw || !watching.size) return
-    redraw = setTimeout(() => {
-      redraw = undefined
-      const chats = [...watching]
-      watching.clear()
-      for (const chatId of chats) {
-        try {
-          host.refresh(chatId)
-        } catch {
-          // Gone.
-        }
-      }
-    }, REDRAW_MS)
-    redraw.unref?.()
-  }
-  // The space a chat is in (its top chat) and every chat under it, by id, with names.
-  const spaceChats = (host: ExtensionHost, chat: ChatDetail) => {
-    let top = chat as Pick<ChatDetail, 'id' | 'parentId' | 'name'>
-    for (let parent = top.parentId && host.chat(top.parentId); parent; parent = parent.parentId && host.chat(parent.parentId)) top = parent
-    const all = host.chats()
-    const inside = new Map<string, string>([[top.id, top.name]])
-    for (let grew = true; grew; ) {
-      grew = false
-      for (const other of all) {
-        if (other.parentId && inside.has(other.parentId) && !inside.has(other.id)) {
-          inside.set(other.id, other.name)
-          grew = true
-        }
-      }
-    }
-    return inside
-  }
-  const eventsFor = (host: ExtensionHost, chat: ChatDetail, scope: Scope) => {
-    type Shown = { event: StoredEvent; text: (hash: string) => string; where?: string }
-    const from = (chatId: string | undefined, where?: string): Shown[] => {
-      try {
-        const store = activityOf(host, chatId)
-        return store.read().map((event) => ({ event, text: store.text, ...(where && { where }) }))
-      } catch {
-        return []
-      }
-    }
-    if (scope === 'none') return from(undefined)
-    if (scope === 'chat') return from(chat.id)
-    return [...spaceChats(host, chat)]
-      .flatMap(([id, name]) => from(id, id === chat.id ? undefined : name))
-      .sort((a, b) => (a.event.at < b.event.at ? -1 : a.event.at > b.event.at ? 1 : 0))
-  }
   return {
     id: 'inspector',
     name: 'Inspector',
@@ -427,7 +368,7 @@ export function createInspectorExtension(): Extension {
     onActivity(event, { host, values }) {
       if (gone(host, event.chatId)) return
       log.record(host, event, keepOf(values))
-      redrawSoon(host)
+      activity.changed(host)
     },
     // The engine's report of what a turn used goes with the turn it's for.
     onUsage({ usage, chat }, { host }) {
@@ -465,27 +406,7 @@ export function createInspectorExtension(): Extension {
         },
       },
     ],
-    panels: [
-      {
-        id: 'activity',
-        title: 'Inspector',
-        icon: 'pulse',
-        render(chat: ChatDetail, { host }) {
-          watching.add(chat.id)
-          const { scope, kind } = filters.get(chat.id) ?? { scope: 'chat', kind: 'all' }
-          return activityView(eventsFor(host, chat, scope), scope, kind, host.time)
-        },
-        onAction(action, chat) {
-          const current = filters.get(chat.id) ?? { scope: 'chat' as Scope, kind: 'all' as const }
-          if (action.name === 'scope' && (action.value === 'chat' || action.value === 'space' || action.value === 'none')) {
-            filters.set(chat.id, { scope: action.value, kind: 'all' })
-          }
-          if (action.name === 'kind' && typeof action.value === 'string') {
-            filters.set(chat.id, { ...current, kind: action.value })
-          }
-        },
-      },
-    ],
+    panels: [activity.panel],
     // Messages deleted while the Inspector was off, or before it cleared its Activity of them, go now.
     onStart({ host }) {
       return log.clearAll(host, (chatId, fate, since) => {
@@ -503,10 +424,9 @@ export function createInspectorExtension(): Extension {
       host.refresh(chat.id)
     },
     onChatRemoved(chat) {
-      filters.delete(chat.id)
       parsed.delete(chat.id)
       matched.delete(chat.id)
-      watching.delete(chat.id)
+      activity.chatRemoved(chat.id)
       log.chatRemoved(chat.id)
     },
   }
