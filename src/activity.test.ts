@@ -358,7 +358,10 @@ describe('deleting a message', () => {
     expect([after[0], after[1], after[3]]).toEqual([before[0], before[1], before[4]])
     expect(after[1]!.sections!.map((s) => t.text(id, s.hash))).toEqual(['Summarize.', 'So far: first'])
     expect([after[2], after[4]]).toEqual([before[3]!, before[5]!].map(({ sections: _s, result: _r, ...rest }) => ({ ...rest, stripped: true })))
-    // What comes next is kept as ever.
+    // What comes next is kept as ever. A call this close to the deletion might have begun before it (its time is rounded),
+    // and would lose its texts too.
+    const deleted = Date.now()
+    await until(() => Date.now() > deleted + 200)
     await talk(t, id, ['fourth'])
     expect(t.events(id).at(-1)!.sections!.map((s) => t.text(id, s.hash))).toEqual(['Summarize.', 'So far: fourth'])
     expect(t.events(id)).toHaveLength(7)
