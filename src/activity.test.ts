@@ -9,7 +9,8 @@ import type { Adapter, ClientMessage, CoreMessage } from '@kothar/core/shared'
 import { sandboxingMachine } from '@kothar/core/test-machine'
 import { until } from '@kothar/core/test-wait'
 import { timeWords } from '@kothar/core/shared'
-import { ACTIVITY_FILE, ACTIVITY_TEXT_DIR, activityView, filterOf, keptOf, MAX_EVENTS, parseEvents, type StoredEvent } from './activity.ts'
+import { ACTIVITY_FILE, ACTIVITY_TEXT_DIR, keptOf, MAX_EVENTS, parseEvents, type StoredEvent } from './activity.ts'
+import { activityView, filterOf, FIRST_SHOWN, MORE_SHOWN, type Shown } from './activity-view.ts'
 import { createInspectorExtension } from './index.ts'
 
 // The first model the core picks for summaries (SUMMARY_MODELS in the core's models.ts).
@@ -205,7 +206,7 @@ describe('Activity', () => {
     expect(changes[1]!.detail).toContain('Careful is on.')
   })
 
-  it('lists quiet workers, messages, tool calls, carrying a turn on and an extension’s own events, and the space filter gathers them', async () => {
+  it('lists quiet subagents, messages, tool calls, carrying a turn on and an extension’s own events, and the space filter gathers them', async () => {
     const t = await core()
     const id = t.create()
     await t.send(id, 'first')
@@ -218,9 +219,9 @@ describe('Activity', () => {
     host.continue(id, 'Carry on, please.')
     await t.idle(id)
     expect(t.events(id).map((e) => [e.kind, e.title])).toEqual([
-      ['worker', 'Started a quiet worker: Researcher'],
+      ['worker', 'Started a quiet subagent: Researcher'],
       ['worker', 'Sent Researcher a message'],
-      ['tool', 'Called its own tool echo_back'],
+      ['tool', 'Called its own tool echo_back · text: hi'],
       ['other', 'Launched the browser'],
       ['retry', 'Carried the turn on'],
     ])
@@ -235,13 +236,13 @@ describe('Activity', () => {
     t.handle({ type: 'extension.panel.get', chatId: id, extension: 'inspector', panel: 'activity' })
     await until(() => t.panel(id, 'activity')?.type === 'stack')
     const titles = (view: ExtensionView | undefined) =>
-      (find(view, (v) => v.type === 'card') as { title: string }[]).map((c) => c.title).filter((title) => !['Input', 'Result', 'The message', 'Sent to carry it on'].includes(title))
+      (find(view, (v) => v.type === 'section') as { title: string }[]).map((section) => section.title)
     expect(titles(t.panel(id, 'activity'))).toEqual([
       'Carried the turn on',
       'Launched the browser',
-      'Called its own tool echo_back',
+      'Called its own tool echo_back · text: hi',
       'Sent Researcher a message',
-      'Started a quiet worker: Researcher',
+      'Started a quiet subagent: Researcher',
     ])
     // The whole space gathers what happened in chats under it, saying where.
     const child = host.createChat({ name: 'Child', parentId: id })
@@ -249,6 +250,10 @@ describe('Activity', () => {
     t.handle({ type: 'extension.panel.action', chatId: id, extension: 'inspector', panel: 'activity', action: { name: 'scope', value: 'space' } })
     t.handle({ type: 'extension.panel.get', chatId: id, extension: 'inspector', panel: 'activity' })
     await until(() => titles(t.panel(id, 'activity')).includes('Something in the child'))
+    // Opened, it says where it happened.
+    const [inChild] = find(t.panel(id, 'activity'), (v) => v.type === 'section' && v.title === 'Something in the child') as { key: string }[]
+    t.handle({ type: 'extension.panel.action', chatId: id, extension: 'inspector', panel: 'activity', action: { name: 'fold', value: { key: inChild!.key, open: true } } })
+    await until(() => JSON.stringify(t.panel(id, 'activity')).includes('in Child'))
     expect(find(t.panel(id, 'activity'), (v) => v.type === 'text' && v.text.startsWith('Other · in Child · '))).toHaveLength(1)
   })
 
@@ -310,6 +315,127 @@ describe('Activity', () => {
   })
 })
 
+describe('deleting a message', () => {
+  // Rewrites each message, as Plan does, so the Activity holds its text.
+  const rewriter: Extension = { id: 'rewriter', name: 'Rewriter', description: '', enabledByDefault: true, transformMessage: (text) => `[rewritten] ${text}` }
+  // Turns a millisecond apart or more, as real ones are.
+  const tick = () => {
+    const now = Date.now()
+    return until(() => Date.now() > now + 1)
+  }
+  const talk = async (t: Awaited<ReturnType<typeof core>>, id: string, texts: string[]) => {
+    for (const text of texts) {
+      await tick()
+      await t.send(id, text)
+      await tick()
+      await t.host().complete({ system: 'Summarize.', prompt: `So far: ${text}`, timeoutMs: 5000, chatId: id })
+    }
+  }
+  const onDisk = (t: Awaited<ReturnType<typeof core>>, id: string) => {
+    const dir = join(t.garage, 'chats', id, 'inspector')
+    return readdirSync(dir, { recursive: true, withFileTypes: true })
+      .filter((file) => file.isFile())
+      .map((file) => readFileSync(join(file.parentPath, file.name), 'utf8'))
+      .join('\n')
+  }
+  const entryOf = (t: Awaited<ReturnType<typeof core>>, id: string, words: string) =>
+    t.chat(id)!.entries.findIndex((e) => e.type === 'user.message' && e.text.includes(words))
+
+  it('takes its text off the disk, and leaves the other messages’ events', async () => {
+    const t = await core(undefined, [rewriter])
+    const id = t.create()
+    await talk(t, id, ['first', 'my key is sk-SECRET', 'third'])
+    expect(onDisk(t, id)).toContain('SECRET')
+    const before = t.events(id)
+    expect(before.map((e) => e.kind)).toEqual(['turn', 'model', 'turn', 'model', 'turn', 'model'])
+
+    t.handle({ type: 'chat.deleteMessage', chatId: id, entry: entryOf(t, id, 'SECRET') })
+
+    expect(onDisk(t, id)).not.toContain('SECRET')
+    const after = t.events(id)
+    // Its own event is gone. The first message's are as they were, and so is the third's own; a later summary keeps its line only.
+    expect(after.map((e) => e.id)).toEqual([before[0], before[1], before[3], before[4], before[5]].map((e) => e!.id))
+    expect([after[0], after[1], after[3]]).toEqual([before[0], before[1], before[4]])
+    expect(after[1]!.sections!.map((s) => t.text(id, s.hash))).toEqual(['Summarize.', 'So far: first'])
+    expect([after[2], after[4]]).toEqual([before[3]!, before[5]!].map(({ sections: _s, result: _r, ...rest }) => ({ ...rest, stripped: true })))
+    // What comes next is kept as ever. A call this close to the deletion might have begun before it (its time is rounded),
+    // and would lose its texts too.
+    const deleted = Date.now()
+    await until(() => Date.now() > deleted + 200)
+    await talk(t, id, ['fourth'])
+    expect(t.events(id).at(-1)!.sections!.map((s) => t.text(id, s.hash))).toEqual(['Summarize.', 'So far: fourth'])
+    expect(t.events(id)).toHaveLength(7)
+  })
+
+  it('while a turn runs, keeps what that turn writes, and drops what a summary begun before it still quotes', async () => {
+    const finish: (() => void)[] = []
+    const t = await core(
+      [
+        { type: 'tool.started', toolId: 'n', name: 'shell', kind: 'shell', summary: 'curl https://example.com', input: {} },
+        { type: 'permission', toolId: 'n', name: 'shell', kind: 'shell', summary: 'curl https://example.com', input: {}, output: 'ok', command: 'curl https://example.com' },
+        { type: 'text.completed', text: 'Done' },
+      ],
+      [rewriter],
+      (adapter) => ({
+        ...adapter,
+        async complete(machine, options) {
+          await new Promise<void>((resolve) => finish.push(resolve))
+          return adapter.complete!(machine, options)
+        },
+      }),
+    )
+    const id = t.create()
+    const ask = async (text: string) => {
+      await tick()
+      t.handle({ type: 'chat.send', chatId: id, text })
+      await until(() => t.chat(id)!.status === 'waiting')
+    }
+    const answer = async () => {
+      const asked = t.chat(id)!.entries.findLast((e) => e.type === 'permission.requested') as { requestId: string }
+      t.handle({ type: 'permission.respond', chatId: id, requestId: asked.requestId, allow: true })
+      await t.idle(id)
+    }
+    await ask('my key is sk-SECRET')
+    await answer()
+    const summary = t.host().complete({ system: 'Summarize.', prompt: 'So far: sk-SECRET', timeoutMs: 5000, chatId: id })
+    await until(() => finish.length === 1)
+    await ask('second')
+
+    t.handle({ type: 'chat.deleteMessage', chatId: id, entry: entryOf(t, id, 'SECRET') })
+    await tick()
+    finish[0]!()
+    await summary
+    await answer()
+
+    expect(onDisk(t, id)).not.toContain('SECRET')
+    expect(t.events(id).map((e) => [e.kind, e.decision, e.stripped])).toEqual([
+      ['turn', undefined, undefined],
+      ['model', undefined, true],
+      ['permission', 'allowed', undefined],
+    ])
+  })
+
+  it('clears what an older version left behind, or was deleted while it was off, when it starts', async () => {
+    const t = await core(undefined, [rewriter])
+    const id = t.create()
+    await talk(t, id, ['first', 'my key is sk-SECRET', 'third'])
+    t.handle({ type: 'extension.setEnabled', extensionId: 'inspector', enabled: false })
+    t.handle({ type: 'chat.deleteMessage', chatId: id, entry: entryOf(t, id, 'SECRET') })
+    expect(onDisk(t, id)).toContain('SECRET')
+
+    t.handle({ type: 'extension.setEnabled', extensionId: 'inspector', enabled: true })
+    await until(() => !onDisk(t, id).includes('SECRET'))
+    expect(t.events(id).filter((e) => e.kind === 'turn')).toHaveLength(2)
+    // Cleared once: what's written after that stays, whatever starts it again.
+    await talk(t, id, ['fourth'])
+    t.handle({ type: 'extension.setEnabled', extensionId: 'inspector', enabled: false })
+    t.handle({ type: 'extension.setEnabled', extensionId: 'inspector', enabled: true })
+    await until(() => existsSync(join(t.garage, 'chats', id, 'inspector', 'cleared.json')))
+    await tick()
+    expect(t.events(id).at(-1)!.sections!.map((s) => t.text(id, s.hash))).toEqual(['Summarize.', 'So far: fourth'])
+  })
+})
+
 describe('labels', () => {
   const event = (kind: string, title: string, label?: string) =>
     ({ id: title, at: '2026-12-03T10:00:00.000Z', kind, title, by: { name: 'X' }, ...(label && { label }) }) as unknown as Parameters<typeof filterOf>[0] & ActivityEvent
@@ -318,9 +444,59 @@ describe('labels', () => {
     expect(filterOf(event('browser', 'b'))).toBe('label:Browser')
     expect(filterOf(event('model', 'c'))).toBe('model')
     const events = [event('other', 'a', 'Browser'), event('browser', 'b'), event('model', 'c')].map((e) => ({ event: e as never, text: () => '' }))
-    const json = JSON.stringify(activityView(events, 'chat', 'label:Browser', timeWords()))
+    const json = JSON.stringify(activityView(events, { scope: 'chat', kind: 'label:Browser', limit: 50, opened: new Set(['a', 'b', 'c']) }, timeWords()))
     expect(json).toContain('"label":"Browser"')
     expect(json).toContain('Browser · ')
     expect(json).not.toContain('Model call · ')
+  })
+})
+
+describe('a long Activity', () => {
+  const events = (count: number, reads: string[]): Shown[] =>
+    Array.from({ length: count }, (_, i) => ({
+      event: {
+        id: `e${i}`,
+        at: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+        kind: 'model',
+        by: { name: 'Memory' },
+        title: `Call ${i}`,
+        detail: `took ${i} s`,
+        sections: [{ label: 'Prompt', hash: `p${i}`, chars: 4000 }],
+        result: { hash: `r${i}`, chars: 40 },
+      } as StoredEvent,
+      text: (hash) => (reads.push(hash), `text of ${hash}`),
+    }))
+  const draw = (all: Shown[], opened: string[] = [], limit = FIRST_SHOWN) =>
+    activityView(all, { scope: 'chat', kind: 'all', limit, opened: new Set(opened) }, timeWords())
+  const codes = (view: ExtensionView) => (find(view, (v) => v.type === 'code') as { text: string }[]).map((v) => v.text)
+
+  it('reads an event’s texts only once they’re opened, one by one', () => {
+    const reads: string[] = []
+    const all = events(3, reads)
+    expect(codes(draw(all))).toEqual([])
+    expect(codes(draw(all, ['e1']))).toEqual(['took 1 s'])
+    expect(reads).toEqual([])
+    expect(codes(draw(all, ['e1', 'e1/0']))).toEqual(['took 1 s', 'text of p1'])
+    expect(reads).toEqual(['p1'])
+  })
+
+  it('draws the newest first, and more when asked, until every one is there', () => {
+    const all = events(MAX_EVENTS, [])
+    const titles = (view: ExtensionView) => (find(view, (v) => v.type === 'section') as { title: string }[]).map((v) => v.title)
+    const labels = (view: ExtensionView) => find(view, (v) => v.type === 'button').map((v) => (v as { label: string }).label)
+    const first = draw(all)
+    expect(titles(first)).toHaveLength(FIRST_SHOWN)
+    expect(titles(first)[0]).toBe(`Call ${MAX_EVENTS - 1}`)
+    expect(labels(first)).toEqual([`Show ${MORE_SHOWN} more`])
+    const most = draw(all, [], MAX_EVENTS - 10)
+    expect(labels(most)).toEqual(['Show 10 more'])
+    const whole = draw(all, [], MAX_EVENTS)
+    expect(titles(whole).at(-1)).toBe('Call 0')
+    expect(labels(whole)).toEqual([])
+  })
+
+  it('stays quick to draw: a thousand events with long texts make a small view', () => {
+    const all = events(MAX_EVENTS, []).map((shown) => ({ ...shown, text: () => 'x'.repeat(20_000) }))
+    expect(JSON.stringify(draw(all)).length).toBeLessThan(50_000)
   })
 })
