@@ -8,7 +8,7 @@ import { createFakeAdapter, type FakeStep } from '@kothar/core/fake'
 import type { ClientMessage, CoreMessage } from '@kothar/core/shared'
 import { sandboxingMachine } from '@kothar/core/test-machine'
 import { until } from '@kothar/core/test-wait'
-import { createInspectorExtension, parseTurns, SENT_FILE, TEXT_DIR, tokensOf, turnsByEntry } from './index.ts'
+import { createInspectorExtension, parseTurns, SENT_FILE, TEXT_DIR, tokenCount, tokensOf, turnsByEntry } from './index.ts'
 
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
@@ -83,6 +83,16 @@ const find = (view: ExtensionView | undefined, match: (v: ExtensionView) => bool
 }
 
 describe('the Inspector', () => {
+  it('writes counts in k, and in M from a million up', () => {
+    const counts = [999, 1200, 9000, 12_400, 999_499, 999_500, 1_260_000, 12_600_000]
+    expect(counts.map(tokenCount)).toEqual(['999', '1.2k', '9k', '12k', '999k', '1M', '1.3M', '13M'])
+  })
+
+  it('says how to open its tab, which starts hidden', () => {
+    const inspector = createInspectorExtension()
+    expect(inspector.description).toContain(`Show ${inspector.panels![0]!.title}`)
+  })
+
   it('shows what the engine reported a turn used, under the turn it was for', async () => {
     const usage = { model: 'fake-small', inputTokens: 1200, outputTokens: 40, cacheReadTokens: 9000, costUsd: 0.0123 }
     const t = await core([
