@@ -105,7 +105,12 @@ export function sentStore(storage: ExtensionStorage, cache: { turns?: StoredTurn
   return { read, text, add, forgetSince, addUsage }
 }
 
-const tokenCount = (n: number) => (n >= 1000 ? `${Number((n / 1000).toFixed(n >= 10_000 ? 0 : 1))}k` : String(n))
+// 1.2k, 45k, 1.3M. From 999,500 up it's in millions, as it would round to 1000k.
+export const tokenCount = (n: number) => {
+  if (n < 1000) return String(n)
+  const [size, unit] = n >= 999_500 ? [n / 1e6, 'M'] : [n / 1000, 'k']
+  return `${Number(size.toFixed(size >= 10 ? 0 : 1))}${unit}`
+}
 const dollars = (usd: number) => (usd >= 1 ? `$${usd.toFixed(2)}` : `$${Number(usd.toPrecision(2))}`)
 
 // The turn's usage as the engine reported it, one row of badges per model.
@@ -349,7 +354,8 @@ export function createInspectorExtension(): Extension {
       'Shows what Kothar actually sends the engine each turn, folded under your message: Kothar’s own rules, each ' +
       'extension’s prompts and tools, the chat’s context and memory, and how the turn ran, each labelled. Kept in the ' +
       'chat’s folder, so it goes with the chat. Its Inspector tab lists what Kothar and extensions did on their own: model ' +
-      'calls, permission answers and the rule behind each, subagents, retries and more.',
+      'calls, permission answers and the rule behind each, subagents, retries and more. The tab starts hidden: press ⌘P ' +
+      'and pick Show Inspector.',
     enabledByDefault: true,
     settings: [
       {

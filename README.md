@@ -2,7 +2,7 @@
 
 The Inspector extension for [Kothar](https://github.com/billwang7599/kothar), a desktop app for running coding agents.
 
-Shows what Kothar sends the engine each turn, folded under your message, and lists what Kothar and extensions did on their own: model calls, permission answers, retries and more.
+Shows what Kothar sends the engine each turn, folded under your message, and lists what Kothar and extensions did on their own: model calls, permission answers, retries and more. That list is the Inspector tab, which starts hidden: press ⌘P and pick Show Inspector.
 
 ## Installing it
 
